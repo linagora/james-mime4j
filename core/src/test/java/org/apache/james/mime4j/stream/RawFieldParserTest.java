@@ -743,4 +743,37 @@ public class RawFieldParserTest {
                 rawParser.parseValue(raw, new ParserCursor(0, raw.length()), RawFieldParser.Delimiters.of(';')));
         }
     }
+
+    @Test
+    public void parseFieldShouldShareTheNamesOfCommonFieldsAndKeepTheirSpelling() throws Exception {
+        RawField first = parser.parseField(ContentUtil.encode("Content-Type: text/plain"));
+        RawField second = parser.parseField(ContentUtil.encode("Content-Type: text/html"));
+        Assert.assertEquals("Content-Type", first.getName());
+        Assert.assertSame(first.getName(), second.getName());
+        Assert.assertEquals("content-type", first.getNameLowerCase());
+        Assert.assertSame(first.getNameLowerCase(), second.getNameLowerCase());
+        Assert.assertEquals("text/html", second.getBody());
+
+        // obs-optional whitespace around the name
+        RawField spaced = parser.parseField(ContentUtil.encode(" Subject \t: hello"));
+        Assert.assertEquals("Subject", spaced.getName());
+        Assert.assertEquals("subject", spaced.getNameLowerCase());
+
+        // other spellings and other names keep their bytes
+        String[][] cases = {
+            {"content-type: x", "content-type", "content-type"},
+            {"SUBJECT: x", "SUBJECT", "subject"},
+            {"From-X: x", "From-X", "from-x"},
+            {"Fro: x", "Fro", "fro"},
+            {"X-Caf\u00e9: x", "X-Caf\u00e9", "x-caf\u00e9"},
+            {"A-Very-Long-Field-Name-Longer-Than-Any-Known-One: x",
+                "A-Very-Long-Field-Name-Longer-Than-Any-Known-One", "a-very-long-field-name-longer-than-any-known-one"},
+        };
+        for (String[] c : cases) {
+            RawField field = parser.parseField(ContentUtil.encode(StandardCharsets.UTF_8, c[0]));
+            Assert.assertEquals(c[0], c[1], field.getName());
+            Assert.assertEquals(c[0], c[2], field.getNameLowerCase());
+            Assert.assertEquals(c[0], "x", field.getBody());
+        }
+    }
 }

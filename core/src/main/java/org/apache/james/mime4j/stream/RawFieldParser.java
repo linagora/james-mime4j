@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Locale;
 
 import org.apache.james.mime4j.MimeException;
 import org.apache.james.mime4j.codec.DecodeMonitor;
@@ -206,6 +207,85 @@ public class RawFieldParser {
     public static final RawFieldParser DEFAULT = new RawFieldParser();
 
     /**
+     * The names of the common header fields, spelled as most mails spell them. A field name of
+     * exactly these bytes, case included, is given these shared Strings and their shared lower
+     * case form, whose hashes are computed once: no String is built per field, and the lookups
+     * by lower case name do not hash a new String. Any other name or spelling is decoded as before.
+     */
+    private static final String[] KNOWN_FIELD_NAMES = {
+        "Received", "X-Received", "Return-Path", "Delivered-To", "Received-SPF",
+        "DKIM-Signature", "X-Google-DKIM-Signature", "ARC-Seal", "ARC-Message-Signature",
+        "ARC-Authentication-Results", "Authentication-Results",
+        "From", "Sender", "To", "Cc", "Bcc", "Reply-To", "Subject", "Date",
+        "Message-ID", "Message-Id", "In-Reply-To", "References",
+        "MIME-Version", "Mime-Version", "Content-Type", "Content-Transfer-Encoding",
+        "Content-Disposition", "Content-ID", "Content-Id", "Content-Description",
+        "Content-Language", "Content-Location",
+        "List-Unsubscribe", "List-Unsubscribe-Post", "List-Id", "Precedence", "Auto-Submitted",
+        "User-Agent", "X-Mailer", "X-Priority", "Importance", "Organization",
+        "Thread-Topic", "Thread-Index", "Accept-Language", "Feedback-ID",
+    };
+
+    private static final class KnownFieldName {
+        final byte[] bytes;
+        final String name;
+        final String lowerCase;
+
+        KnownFieldName(final String name) {
+            this.bytes = name.getBytes(StandardCharsets.US_ASCII);
+            this.name = name;
+            this.lowerCase = name.toLowerCase(Locale.US);
+            // computed once, kept by the String
+            name.hashCode();
+            lowerCase.hashCode();
+        }
+
+        boolean matches(final ByteSequence raw, final int from) {
+            for (int i = 0; i < bytes.length; i++) {
+                if (raw.byteAt(from + i) != bytes[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    // the known names by length
+    private static final KnownFieldName[][] KNOWN_FIELD_NAMES_BY_LENGTH;
+
+    static {
+        int maxLength = 0;
+        for (String name : KNOWN_FIELD_NAMES) {
+            maxLength = Math.max(maxLength, name.length());
+        }
+        List<List<KnownFieldName>> byLength = new ArrayList<>();
+        for (int i = 0; i <= maxLength; i++) {
+            byLength.add(new ArrayList<>());
+        }
+        for (String name : KNOWN_FIELD_NAMES) {
+            byLength.get(name.length()).add(new KnownFieldName(name));
+        }
+        KNOWN_FIELD_NAMES_BY_LENGTH = new KnownFieldName[maxLength + 1][];
+        for (int i = 0; i <= maxLength; i++) {
+            KNOWN_FIELD_NAMES_BY_LENGTH[i] = byLength.get(i).toArray(new KnownFieldName[0]);
+        }
+    }
+
+    /** The known name of exactly the bytes from <code>from</code> to <code>to</code>, or null. */
+    private static KnownFieldName knownFieldName(final ByteSequence raw, final int from, final int to) {
+        int length = to - from;
+        if (length >= KNOWN_FIELD_NAMES_BY_LENGTH.length) {
+            return null;
+        }
+        for (KnownFieldName known : KNOWN_FIELD_NAMES_BY_LENGTH[length]) {
+            if (known.matches(raw, from)) {
+                return known;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Parses the sequence of bytes into {@link RawField}.
      *
      * @throws MimeException if the input data does not contain a valid MIME field.
@@ -233,6 +313,10 @@ public class RawFieldParser {
         int nameStart = 0;
         while (nameStart < nameEnd && (raw.byteAt(nameStart) == ' ' || raw.byteAt(nameStart) == '\t')) {
             nameStart++;
+        }
+        KnownFieldName known = knownFieldName(raw, nameStart, nameEnd);
+        if (known != null) {
+            return new RawField(raw, colon, known.name, known.lowerCase, null);
         }
         String name = ContentUtil.decode(raw, nameStart, nameEnd - nameStart, StandardCharsets.UTF_8);
         return new RawField(raw, colon, name, null);
