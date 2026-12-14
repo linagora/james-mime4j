@@ -63,6 +63,9 @@ public class LenientAddressParser implements AddressParser {
     private static final BitSet ADDRESS_STOP           = RawFieldParser.Delimiters.of(COLON, AT, OPENING_BRACKET);
     private static final BitSet BRACKETED_ROUTE_STOP   = union(ROUTE_STOP, CLOSING_BRACKET_ONLY);
     private static final BitSet ADDRESS_IN_LIST_STOP   = union(ADDRESS_STOP, COMMA_ONLY);
+    // The mailboxes of a group: the delimiters every group passes to parseMailboxes, built once
+    private static final BitSet GROUP_MAILBOX_DELIMITERS = union(COMMA_ONLY, SEMICOLON_ONLY);
+    private static final BitSet GROUP_MAILBOX_STOP       = union(MAILBOX_STOP, GROUP_MAILBOX_DELIMITERS);
 
     /** The RFC 5322 specials but ".", which a plain (dot-atom) local part does not hold. */
     private static final String ADDRESS_SPECIALS       = "()<>[]:;@\\,\"";
@@ -468,8 +471,15 @@ public class LenientAddressParser implements AddressParser {
 
     private List<Mailbox> parseMailboxes(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters,
             final UnclosedLiterals unclosed) {
-        BitSet bitset = union(COMMA_ONLY, delimiters);
-        BitSet mailboxStop = union(MAILBOX_STOP, bitset);
+        BitSet bitset;
+        BitSet mailboxStop;
+        if (delimiters == SEMICOLON_ONLY) {
+            bitset = GROUP_MAILBOX_DELIMITERS;
+            mailboxStop = GROUP_MAILBOX_STOP;
+        } else {
+            bitset = union(COMMA_ONLY, delimiters);
+            mailboxStop = union(MAILBOX_STOP, bitset);
+        }
         List<Mailbox> mboxes = new ArrayList<Mailbox>();
         while (!cursor.atEnd()) {
             int pos = cursor.getPos();
