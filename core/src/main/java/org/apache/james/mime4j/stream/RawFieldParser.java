@@ -622,18 +622,7 @@ public class RawFieldParser {
             if (end == indexFrom) {
                 return;
             }
-            if (end - indexFrom >= BULK_APPEND_MIN && buf instanceof ByteArrayBuffer) {
-                // a long ASCII run appended in one copy rather than a capacity check per char. Not
-                // a short one: the String would cost more than the loop (10 000 one-char runs of
-                // unclosed domain literals allocated 5 times as much)
-                dst.append(new String(((ByteArrayBuffer) buf).buffer(), indexFrom, end - indexFrom,
-                    StandardCharsets.ISO_8859_1));
-                return;
-            }
-            dst.ensureCapacity(dst.length() + (end - indexFrom));
-            for (int j = indexFrom; j < end; j++) {
-                dst.append((char) (buf.byteAt(j) & 0xff));
-            }
+            appendAscii(buf, indexFrom, end, dst);
             return;
         }
         dst.ensureCapacity(dst.length() + (end - indexFrom));
@@ -694,23 +683,47 @@ public class RawFieldParser {
         if (cursor.atEnd()) {
             return;
         }
-        int pos = cursor.getPos();
         int indexFrom = cursor.getPos();
         int indexTo = cursor.getUpperBound();
-        char current = (char) (buf.byteAt(pos) & 0xff);
-        if (current != '\"') {
+        if (buf.byteAt(indexFrom) != '\"') {
             return;
         }
-        pos++;
         indexFrom++;
 
+        // The common quoted string holds no quoted pair, no line break and no non-ASCII byte: its
+        // bytes up to the closing quote are its content, read once
+        int end = indexFrom;
+        boolean plain = true;
+        for (; end < indexTo; end++) {
+            byte b = buf.byteAt(end);
+            if (b == '\"') {
+                break;
+            }
+            if (b == '\\' || b == '\r' || b == '\n' || b < 0) {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) {
+            // past the closing quote, or at the upper bound when there is none
+            cursor.updatePos(end < indexTo ? end + 1 : end);
+            if (!boundary && end - indexFrom > 1 && buf.byteAt(indexFrom) == '=' && buf.byteAt(indexFrom + 1) == '?') {
+                String raw = ContentUtil.decode(buf, indexFrom, end - indexFrom);
+                dst.append(DecoderUtil.decodeEncodedWords(raw, DecodeMonitor.SILENT));
+            } else {
+                appendAscii(buf, indexFrom, end, dst);
+            }
+            return;
+        }
+
+        int pos = indexFrom;
         ByteArrayBuffer dstRaw = DECODE_BUFFER.get();
         dstRaw.clear();
 
         boolean escaped = false;
         for (int i = indexFrom; i < indexTo; i++, pos++) {
             byte currentByte = buf.byteAt(i);
-            current = (char) (currentByte & 0xff);
+            char current = (char) (currentByte & 0xff);
             if (escaped) {
                 if (isLineBreak(current)) {
                     // Deleted, as by MimeUtil#unfold (a fold or a bare CR / LF): the quoted pair
@@ -738,15 +751,11 @@ public class RawFieldParser {
         }
 
         if (CharsetUtil.isASCII(dstRaw)) {
-            // Check for encoded word directly on bytes — avoids an intermediate String
             if (!boundary && dstRaw.length() > 1 && dstRaw.byteAt(0) == '=' && dstRaw.byteAt(1) == '?') {
                 String raw = ContentUtil.decode(dstRaw);
                 dst.append(DecoderUtil.decodeEncodedWords(raw, DecodeMonitor.SILENT));
             } else {
-                // Pure ASCII, not encoded: append bytes as chars — no String allocation
-                for (int i = 0; i < dstRaw.length(); i++) {
-                    dst.append((char) (dstRaw.byteAt(i) & 0xff));
-                }
+                appendAscii(dstRaw, 0, dstRaw.length(), dst);
             }
         } else {
             String decoded = ContentUtil.decode(StandardCharsets.UTF_8, dstRaw);
@@ -757,6 +766,22 @@ public class RawFieldParser {
         }
 
         cursor.updatePos(pos);
+    }
+
+    /**
+     * Appends the ASCII bytes from <code>from</code> to <code>to</code>: a long run in one copy
+     * rather than a capacity check per char. Not a short one: the String would cost more than the
+     * loop (10 000 one-char runs of unclosed domain literals allocated 5 times as much).
+     */
+    private static void appendAscii(final ByteSequence buf, final int from, final int to, final StringBuilder dst) {
+        if (to - from >= BULK_APPEND_MIN && buf instanceof ByteArrayBuffer) {
+            dst.append(new String(((ByteArrayBuffer) buf).buffer(), from, to - from, StandardCharsets.ISO_8859_1));
+            return;
+        }
+        dst.ensureCapacity(dst.length() + (to - from));
+        for (int j = from; j < to; j++) {
+            dst.append((char) (buf.byteAt(j) & 0xff));
+        }
     }
 
 }
