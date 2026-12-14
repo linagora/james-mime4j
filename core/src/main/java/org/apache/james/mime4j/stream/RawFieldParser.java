@@ -330,7 +330,10 @@ public class RawFieldParser {
      *  is not delimited by any character.
      */
     public String parseToken(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters) {
-        StringBuilder dst = new StringBuilder();
+        // The first word is kept as a String, read from the bytes in one copy: a builder is
+        // created only when a second word comes
+        String first = null;
+        StringBuilder dst = null;
         boolean whitespace = false;
         while (!cursor.atEnd()) {
             char current = (char) (buf.byteAt(cursor.getPos()) & 0xff);
@@ -345,7 +348,13 @@ public class RawFieldParser {
                 whitespace = true;
             } else if (current == '(') {
                 skipComment(buf, cursor);
+            } else if (first == null) {
+                first = copyRun(buf, cursor, delimiters, null, false);
+                whitespace = false;
             } else {
+                if (dst == null) {
+                    dst = builderOf(first, cursor);
+                }
                 if (dst.length() > 0 && whitespace) {
                     dst.append(' ');
                 }
@@ -353,7 +362,7 @@ public class RawFieldParser {
                 whitespace = false;
             }
         }
-        return dst.toString();
+        return joined(first, dst);
     }
 
     /**
@@ -386,7 +395,9 @@ public class RawFieldParser {
 
     private String parseValue(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters,
             final boolean boundary, final boolean unescape) {
-        StringBuilder dst = new StringBuilder(initialCapacity(cursor));
+        // As in parseToken: a builder only to join a second word to the first
+        String first = null;
+        StringBuilder dst = null;
         boolean whitespace = false;
         while (!cursor.atEnd()) {
             char current = (char) (buf.byteAt(cursor.getPos()) & 0xff);
@@ -401,21 +412,43 @@ public class RawFieldParser {
                 whitespace = true;
             } else if (current == '(') {
                 skipComment(buf, cursor);
-            } else if (current == '\"') {
-                if (dst.length() > 0 && whitespace) {
-                    dst.append(' ');
-                }
-                copyQuotedContent(buf, cursor, dst, boundary, unescape);
+            } else if (first == null) {
+                first = current == '\"'
+                    ? copyQuotedContent(buf, cursor, null, boundary, unescape)
+                    : copyRun(buf, cursor, delimiters, null, true);
                 whitespace = false;
             } else {
+                if (dst == null) {
+                    dst = builderOf(first, cursor);
+                }
                 if (dst.length() > 0 && whitespace) {
                     dst.append(' ');
                 }
-                copyUnquotedContent(buf, cursor, delimiters, dst);
+                if (current == '\"') {
+                    copyQuotedContent(buf, cursor, dst, boundary, unescape);
+                } else {
+                    copyUnquotedContent(buf, cursor, delimiters, dst);
+                }
                 whitespace = false;
             }
         }
-        return dst.toString();
+        return joined(first, dst);
+    }
+
+    /**
+     * A builder holding the first word of a token, to which more words are joined.
+     */
+    private static StringBuilder builderOf(final String first, final ParserCursor cursor) {
+        // The capacity the builder had before it was created lazily, unless the first piece is
+        // longer: a long token grows through the same sizes, no larger arrays
+        return new StringBuilder(Math.max(initialCapacity(cursor), first.length() + 16)).append(first);
+    }
+
+    private static String joined(final String first, final StringBuilder dst) {
+        if (dst != null) {
+            return dst.toString();
+        }
+        return first != null ? first : "";
     }
 
     /**
@@ -541,6 +574,46 @@ public class RawFieldParser {
         copyRun(buf, cursor, delimiters, dst, true);
     }
 
+    /**
+     * Like {@link #copyContent(ByteSequence, ParserCursor, BitSet, StringBuilder)}, returning the
+     * content rather than appending it: a plain ASCII run is read from the bytes in one copy.
+     *
+     * @param buf buffer with the sequence of bytes to be parsed
+     * @param cursor defines the bounds and current position of the buffer
+     * @param delimiters set of delimiting characters. Can be <code>null</code> if the value
+     *  is delimited by a whitespace or a comment only.
+     */
+    public String readContent(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters) {
+        return copyRun(buf, cursor, delimiters, null, false);
+    }
+
+    /**
+     * Like {@link #copyUnquotedContent(ByteSequence, ParserCursor, BitSet, StringBuilder)},
+     * returning the content rather than appending it.
+     *
+     * @param buf buffer with the sequence of bytes to be parsed
+     * @param cursor defines the bounds and current position of the buffer
+     * @param delimiters set of delimiting characters. Can be <code>null</code> if the value
+     *  is delimited by a whitespace, a quote or a comment only.
+     */
+    public String readUnquotedContent(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters) {
+        return copyRun(buf, cursor, delimiters, null, true);
+    }
+
+    /**
+     * Like {@link #copyQuotedContent(ByteSequence, ParserCursor, StringBuilder, boolean)},
+     * returning the content rather than appending it: the empty string when the cursor is not on
+     * a quote.
+     *
+     * @param buf buffer with the sequence of bytes to be parsed
+     * @param cursor defines the bounds and current position of the buffer
+     * @param decodeEncodedWords whether a content starting with <code>=?</code> is decoded
+     */
+    public String readQuotedContent(final ByteSequence buf, final ParserCursor cursor,
+            final boolean decodeEncodedWords) {
+        return copyQuotedContent(buf, cursor, null, !decodeEncodedWords, true);
+    }
+
     // Bits of the stop chars below 64 that are not delimiters: whitespace (CR and LF are deleted
     // before this test) and '('
     private static final long WSP_OR_COMMENT = 1L << ' ' | 1L << '\t' | 1L << '(';
@@ -555,8 +628,11 @@ public class RawFieldParser {
      * word goes on. A run holding a non-ASCII byte is decoded as UTF-8.
      * <p>
      * The run is found first, then appended at once: the stop test is two bit masks for ASCII.
+     *
+     * @param dst the builder the run is appended to, or <code>null</code> to have it returned
+     * @return the run when <code>dst</code> is <code>null</code>, otherwise <code>null</code>
      */
-    private void copyRun(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters,
+    private String copyRun(final ByteSequence buf, final ParserCursor cursor, final BitSet delimiters,
             final StringBuilder dst, final boolean stopAtQuote) {
         long low = 0L;
         long high = 0L;
@@ -615,15 +691,25 @@ public class RawFieldParser {
                     dstRaw.append(bj);
                 }
             }
-            dst.append(ContentUtil.decode(StandardCharsets.UTF_8, dstRaw));
-            return;
+            return emit(ContentUtil.decode(StandardCharsets.UTF_8, dstRaw), dst);
         }
         if (!lineBreak) {
-            if (end == indexFrom) {
-                return;
+            if (dst == null) {
+                return ContentUtil.decode(buf, indexFrom, end - indexFrom);
             }
             appendAscii(buf, indexFrom, end, dst);
-            return;
+            return null;
+        }
+        if (dst == null) {
+            char[] chars = new char[end - indexFrom];
+            int n = 0;
+            for (int j = indexFrom; j < end; j++) {
+                char c = (char) (buf.byteAt(j) & 0xff);
+                if (!isLineBreak(c)) {
+                    chars[n++] = c;
+                }
+            }
+            return new String(chars, 0, n);
         }
         dst.ensureCapacity(dst.length() + (end - indexFrom));
         for (int j = indexFrom; j < end; j++) {
@@ -632,6 +718,19 @@ public class RawFieldParser {
                 dst.append(c);
             }
         }
+        return null;
+    }
+
+    /**
+     * Returns <code>text</code> when there is no builder, otherwise appends it and returns
+     * <code>null</code>.
+     */
+    private static String emit(final String text, final StringBuilder dst) {
+        if (dst == null) {
+            return text;
+        }
+        dst.append(text);
+        return null;
     }
 
     /**
@@ -675,18 +774,20 @@ public class RawFieldParser {
     }
 
     /**
+     * @param dst the builder the content is appended to, or <code>null</code> to have it returned
      * @param boundary when set, the content is never decoded as encoded words (a boundary, an
      *   address local part)
+     * @return the content when <code>dst</code> is <code>null</code>, otherwise <code>null</code>
      */
-    private void copyQuotedContent(final ByteSequence buf, final ParserCursor cursor,
+    private String copyQuotedContent(final ByteSequence buf, final ParserCursor cursor,
             final StringBuilder dst, final boolean boundary, final boolean unescape) {
         if (cursor.atEnd()) {
-            return;
+            return emit("", dst);
         }
         int indexFrom = cursor.getPos();
         int indexTo = cursor.getUpperBound();
         if (buf.byteAt(indexFrom) != '\"') {
-            return;
+            return emit("", dst);
         }
         indexFrom++;
 
@@ -709,11 +810,13 @@ public class RawFieldParser {
             cursor.updatePos(end < indexTo ? end + 1 : end);
             if (!boundary && end - indexFrom > 1 && buf.byteAt(indexFrom) == '=' && buf.byteAt(indexFrom + 1) == '?') {
                 String raw = ContentUtil.decode(buf, indexFrom, end - indexFrom);
-                dst.append(DecoderUtil.decodeEncodedWords(raw, DecodeMonitor.SILENT));
-            } else {
-                appendAscii(buf, indexFrom, end, dst);
+                return emit(DecoderUtil.decodeEncodedWords(raw, DecodeMonitor.SILENT), dst);
             }
-            return;
+            if (dst == null) {
+                return ContentUtil.decode(buf, indexFrom, end - indexFrom);
+            }
+            appendAscii(buf, indexFrom, end, dst);
+            return null;
         }
 
         int pos = indexFrom;
@@ -750,22 +853,23 @@ public class RawFieldParser {
             }
         }
 
+        cursor.updatePos(pos);
         if (CharsetUtil.isASCII(dstRaw)) {
             if (!boundary && dstRaw.length() > 1 && dstRaw.byteAt(0) == '=' && dstRaw.byteAt(1) == '?') {
                 String raw = ContentUtil.decode(dstRaw);
-                dst.append(DecoderUtil.decodeEncodedWords(raw, DecodeMonitor.SILENT));
-            } else {
-                appendAscii(dstRaw, 0, dstRaw.length(), dst);
+                return emit(DecoderUtil.decodeEncodedWords(raw, DecodeMonitor.SILENT), dst);
             }
-        } else {
-            String decoded = ContentUtil.decode(StandardCharsets.UTF_8, dstRaw);
-            if (!boundary && decoded.startsWith("=?")) {
-                decoded = DecoderUtil.decodeEncodedWords(decoded, DecodeMonitor.SILENT);
+            if (dst == null) {
+                return ContentUtil.decode(dstRaw);
             }
-            dst.append(decoded);
+            appendAscii(dstRaw, 0, dstRaw.length(), dst);
+            return null;
         }
-
-        cursor.updatePos(pos);
+        String decoded = ContentUtil.decode(StandardCharsets.UTF_8, dstRaw);
+        if (!boundary && decoded.startsWith("=?")) {
+            decoded = DecoderUtil.decodeEncodedWords(decoded, DecodeMonitor.SILENT);
+        }
+        return emit(decoded, dst);
     }
 
     /**
